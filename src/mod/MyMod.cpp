@@ -1,63 +1,53 @@
-// EpicHit Test v2 - checks that attacks can be hooked on Android.
-// Writes counters to Android/media/org.levimc.launcher/epichit.txt
-// ("break" = control test). v1 crashed inside pl::modmenu::registerModule, so no ModMenu here.
-// GameMode vtable slots (Itanium ABI): startDestroyBlock=2, attack=16
-// (order taken from LeviLamina's GameMode.h). Change them here if wrong.
+// EpicHit Test v3 - diagnosis only, no hooks.
+// v2 found no hook target; this checks whether class names exist in the game.
 #include "mod/MyMod.h"
 
-#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 
 #include <pl/Mod.hpp>
-#include <pl/memory/Hook.hpp>
 #include <pl/memory/Vtable.hpp>
 
 namespace {
 
-constexpr const char *kLib = "libminecraftpe.so";
-constexpr const char *kOut = "/storage/emulated/0/Android/media/org.levimc.launcher/epichit.txt";
+void diagnose() {
+    FILE *out = std::fopen("/storage/emulated/0/Android/media/org.levimc.launcher/epichit.txt", "w");
+    if (!out) return;
+    std::fprintf(out, "EpicHit v3\n");
 
-std::atomic<int> gAttacks{0};
-std::atomic<int> gBreaks{0};
-std::atomic<int> gHooks{0};
-
-void report() {
-    if (FILE *f = std::fopen(kOut, "w")) {
-        std::fprintf(f, "EpicHit v2\nhooks %d\nattack %d\nbreak %d\n",
-                     gHooks.load(), gAttacks.load(), gBreaks.load());
-        std::fclose(f);
+    const char *names[] = {"8GameMode", "12SurvivalMode", "6Player", "3Mob"};
+    int found[4]{};
+    int parts = 0;
+    char line[1024], shown[1024] = "";
+    if (FILE *maps = std::fopen("/proc/self/maps", "r")) {
+        while (std::fgets(line, sizeof line, maps)) {
+            unsigned long from, to;
+            char perm[5];
+            const char *path = std::strchr(line, '/');
+            if (!path || !std::strstr(path, "minecraftpe.so")) continue;
+            if (std::sscanf(line, "%lx-%lx %4s", &from, &to, perm) != 3 || perm[0] != 'r') continue;
+            ++parts;
+            if (std::strcmp(shown, path) != 0) {
+                std::snprintf(shown, sizeof shown, "%s", path);
+                std::fprintf(out, "lib %s", path);
+            }
+            for (int i = 0; i < 4; ++i)
+                if (memmem(reinterpret_cast<void *>(from), to - from, names[i], std::strlen(names[i]) + 1))
+                    ++found[i];
+        }
+        std::fclose(maps);
     }
-}
-
-// Arguments are passed through untouched (all are pointers or small integers).
-using Fn = uintptr_t (*)(void *, void *, uintptr_t, void *);
-Fn gOrig[4]{};
-
-template <int I, bool IsAttack>
-uintptr_t detour(void *self, void *a, uintptr_t b, void *c) {
-    if (IsAttack) ++gAttacks; else ++gBreaks;
-    return gOrig[I](self, a, b, c);
-}
-
-bool hookSlot(const char *type, size_t slot, Fn replacement, int index, uintptr_t &seen) {
-    auto target = pl::memory::resolveVtableFunction(type, slot, kLib);
-    if (!target || target == seen) return false; // missing, or same function as base class
-    seen = target;
-    if (pl::memory::hook(reinterpret_cast<void *>(target), reinterpret_cast<void *>(replacement),
-                         reinterpret_cast<void **>(&gOrig[index])) != 0)
-        return false;
-    ++gHooks;
-    return true;
-}
-
-void installHooks() {
-    uintptr_t attack = 0, destroy = 0;
-    hookSlot("8GameMode", 16, detour<0, true>, 0, attack);
-    hookSlot("12SurvivalMode", 16, detour<1, true>, 1, attack);
-    hookSlot("8GameMode", 2, detour<2, false>, 2, destroy);
-    hookSlot("12SurvivalMode", 2, detour<3, false>, 3, destroy);
+    std::fprintf(out, "parts %d\n", parts);
+    for (int i = 0; i < 4; ++i) {
+        std::fprintf(out, "%s text=%d slot2=%d slot16=%d\n", names[i], found[i],
+                     pl::memory::resolveVtableFunction(names[i], 2, "libminecraftpe.so") != 0,
+                     pl::memory::resolveVtableFunction(names[i], 16, "libminecraftpe.so") != 0);
+        std::fflush(out);
+    }
+    std::fprintf(out, "done\n");
+    std::fclose(out);
 }
 
 } // namespace
@@ -74,16 +64,9 @@ ClangeMeMod::ClangeMeMod() : mSelf(*ll::mod::NativeMod::current()) {}
 bool ClangeMeMod::load() { return true; }
 
 bool ClangeMeMod::enable() {
-    static std::atomic<bool> started{false};
-    if (started.exchange(true)) return true;
-
-    // The game library may not be loaded yet, so retry for a while.
     std::thread([] {
-        for (int i = 0; i < 1800; ++i) {
-            if (gHooks.load() == 0) installHooks();
-            report();
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
+        std::this_thread::sleep_for(std::chrono::seconds(30));
+        diagnose();
     }).detach();
     return true;
 }
