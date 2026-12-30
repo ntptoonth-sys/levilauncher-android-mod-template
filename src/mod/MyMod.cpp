@@ -1,53 +1,46 @@
-// EpicHit Test v3 - diagnosis only, no hooks.
-// v2 found no hook target; this checks whether class names exist in the game.
+// EpicHit Test v4 - counts attacks only.
+// Signature from QYCottage/BedrockTools (MIT), as used in sang765/levibatone.
 #include "mod/MyMod.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <cstring>
 #include <thread>
 
 #include <pl/Mod.hpp>
-#include <pl/memory/Vtable.hpp>
+#include <pl/memory/Hook.hpp>
+#include <pl/memory/Signature.hpp>
 
 namespace {
 
-void diagnose() {
-    FILE *out = std::fopen("/storage/emulated/0/Android/media/org.levimc.launcher/epichit.txt", "w");
-    if (!out) return;
-    std::fprintf(out, "EpicHit v3\n");
+std::atomic<int> attacks{0};
 
-    const char *names[] = {"8GameMode", "12SurvivalMode", "6Player", "3Mob"};
-    int found[4]{};
-    int parts = 0;
-    char line[1024], shown[1024] = "";
-    if (FILE *maps = std::fopen("/proc/self/maps", "r")) {
-        while (std::fgets(line, sizeof line, maps)) {
-            unsigned long from, to;
-            char perm[5];
-            const char *path = std::strchr(line, '/');
-            if (!path || !std::strstr(path, "minecraftpe.so")) continue;
-            if (std::sscanf(line, "%lx-%lx %4s", &from, &to, perm) != 3 || perm[0] != 'r') continue;
-            ++parts;
-            if (std::strcmp(shown, path) != 0) {
-                std::snprintf(shown, sizeof shown, "%s", path);
-                std::fprintf(out, "lib %s", path);
-            }
-            for (int i = 0; i < 4; ++i)
-                if (memmem(reinterpret_cast<void *>(from), to - from, names[i], std::strlen(names[i]) + 1))
-                    ++found[i];
+using AttackFn = bool (*)(void *, void *, bool, const void *);
+AttackFn original = nullptr;
+
+bool detour(void *gameMode, void *target, bool predictive, const void *hit) {
+    ++attacks;
+    return original(gameMode, target, predictive, hit);
+}
+
+const char *kSig = "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 58 D0 3B D5 F3 03 00 AA F4 03 03 AA ? ? ? F9 F5 03 02 2A";
+
+void run() {
+    std::this_thread::sleep_for(std::chrono::seconds(20));
+    const auto address = pl::memory::resolveSignature(kSig, "libminecraftpe.so");
+    int result = -1;
+    if (address)
+        result = pl::memory::hook(reinterpret_cast<void *>(address),
+                                  reinterpret_cast<void *>(&detour),
+                                  reinterpret_cast<void **>(&original));
+    for (;;) {
+        if (FILE *out = std::fopen("/storage/emulated/0/Android/media/org.levimc.launcher/epichit.txt", "w")) {
+            std::fprintf(out, "EpicHit v4\nfound %d\nhook %d\nattack %d\n",
+                         address != 0, result, attacks.load());
+            std::fclose(out);
         }
-        std::fclose(maps);
+        std::this_thread::sleep_for(std::chrono::seconds(3));
     }
-    std::fprintf(out, "parts %d\n", parts);
-    for (int i = 0; i < 4; ++i) {
-        std::fprintf(out, "%s text=%d slot2=%d slot16=%d\n", names[i], found[i],
-                     pl::memory::resolveVtableFunction(names[i], 2, "libminecraftpe.so") != 0,
-                     pl::memory::resolveVtableFunction(names[i], 16, "libminecraftpe.so") != 0);
-        std::fflush(out);
-    }
-    std::fprintf(out, "done\n");
-    std::fclose(out);
 }
 
 } // namespace
@@ -64,10 +57,7 @@ ClangeMeMod::ClangeMeMod() : mSelf(*ll::mod::NativeMod::current()) {}
 bool ClangeMeMod::load() { return true; }
 
 bool ClangeMeMod::enable() {
-    std::thread([] {
-        std::this_thread::sleep_for(std::chrono::seconds(30));
-        diagnose();
-    }).detach();
+    std::thread(run).detach();
     return true;
 }
 
