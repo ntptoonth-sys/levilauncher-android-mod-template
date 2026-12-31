@@ -1,46 +1,73 @@
-// EpicHit Test v4 - counts attacks only.
-// Signature from QYCottage/BedrockTools (MIT), as used in sang765/levibatone.
+// EF Dump v5 - copies your own libminecraftpe.so into gzip parts for analysis.
 #include "mod/MyMod.h"
 
-#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <dlfcn.h>
+#include <string>
+#include <sys/stat.h>
 #include <thread>
+#include <vector>
 
 #include <pl/Mod.hpp>
-#include <pl/memory/Hook.hpp>
-#include <pl/memory/Signature.hpp>
 
 namespace {
 
-std::atomic<int> attacks{0};
+const char *kDir = "/storage/emulated/0/Android/media/org.levimc.launcher/efdump";
 
-using AttackFn = bool (*)(void *, void *, bool, const void *);
-AttackFn original = nullptr;
-
-bool detour(void *gameMode, void *target, bool predictive, const void *hit) {
-    ++attacks;
-    return original(gameMode, target, predictive, hit);
+void status(const std::string &text) {
+    if (FILE *out = std::fopen((std::string(kDir) + "/status.txt").c_str(), "w")) {
+        std::fputs(text.c_str(), out);
+        std::fclose(out);
+    }
 }
 
-const char *kSig = "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 58 D0 3B D5 F3 03 00 AA F4 03 03 AA ? ? ? F9 F5 03 02 2A";
+std::string findLib() {
+    std::string found;
+    if (FILE *maps = std::fopen("/proc/self/maps", "r")) {
+        char line[1024];
+        while (std::fgets(line, sizeof(line), maps)) {
+            std::string s = line;
+            const auto slash = s.find('/');
+            if (slash == std::string::npos || s.find("libminecraftpe.so") == std::string::npos) continue;
+            found = s.substr(slash, s.find_last_not_of('\n') - slash + 1);
+            break;
+        }
+        std::fclose(maps);
+    }
+    return found;
+}
 
 void run() {
-    std::this_thread::sleep_for(std::chrono::seconds(20));
-    const auto address = pl::memory::resolveSignature(kSig, "libminecraftpe.so");
-    int result = -1;
-    if (address)
-        result = pl::memory::hook(reinterpret_cast<void *>(address),
-                                  reinterpret_cast<void *>(&detour),
-                                  reinterpret_cast<void **>(&original));
-    for (;;) {
-        if (FILE *out = std::fopen("/storage/emulated/0/Android/media/org.levimc.launcher/epichit.txt", "w")) {
-            std::fprintf(out, "EpicHit v4\nfound %d\nhook %d\nattack %d\n",
-                         address != 0, result, attacks.load());
-            std::fclose(out);
+    std::this_thread::sleep_for(std::chrono::seconds(15));
+    mkdir(kDir, 0775);
+    void *z = dlopen("libz.so", RTLD_NOW);
+    if (!z) return status("error: no libz");
+    auto gzopen = reinterpret_cast<void *(*)(const char *, const char *)>(dlsym(z, "gzopen"));
+    auto gzwrite = reinterpret_cast<int (*)(void *, const void *, unsigned)>(dlsym(z, "gzwrite"));
+    auto gzclose = reinterpret_cast<int (*)(void *)>(dlsym(z, "gzclose"));
+    const std::string lib = findLib();
+    FILE *in = std::fopen(lib.c_str(), "rb");
+    if (!in) return status("error: cannot open " + lib);
+
+    std::vector<char> buffer(1 << 20);
+    int part = 0;
+    bool more = true;
+    while (more) {
+        const std::string name = std::string(kDir) + "/mc_part" + std::to_string(++part) + ".gz";
+        void *out = gzopen(name.c_str(), "wb6");
+        if (!out) return status("error: cannot write part");
+        status("working part " + std::to_string(part));
+        for (int mb = 0; mb < 48; ++mb) {
+            const size_t got = std::fread(buffer.data(), 1, buffer.size(), in);
+            if (got && gzwrite(out, buffer.data(), static_cast<unsigned>(got)) != static_cast<int>(got))
+                return status("error: write failed (storage full?)");
+            if (got < buffer.size()) { more = false; break; }
         }
-        std::this_thread::sleep_for(std::chrono::seconds(3));
+        if (gzclose(out) != 0) return status("error: close failed");
     }
+    std::fclose(in);
+    status("done, parts " + std::to_string(part) + "\n" + lib);
 }
 
 } // namespace
